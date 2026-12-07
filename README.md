@@ -36,3 +36,6 @@ Example Claude desktop config entry (use the absolute path to `uv`):
 
 Dependencies are pinned exactly in `pyproject.toml`; `uv.lock` is checked in. Note that `mcp` 2.x renamed
 `FastMCP` to `MCPServer` (`mcp.server.mcpserver`).
+
+## License
+MIT, see [LICENSE](LICENSE).

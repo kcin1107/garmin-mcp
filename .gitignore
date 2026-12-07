@@ -1,4 +1,33 @@
+# Python / tooling
 .venv/
 __pycache__/
 *.pyc
 .pytest_cache/
+build/
+dist/
+*.egg-info/
+
+# Secrets: never commit credentials or tokens
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+*.pfx
+*credentials*.json
+*secret*
+*token*.json
+connect-personal-api-key
+connect-personal-api-bearer-token.json
+
+# Personal Garmin data (activity downloads, exports)
+*.zip
+*.fit
+*.gpx
+*.tcx
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
