@@ -21,7 +21,7 @@ You need [uv](https://docs.astral.sh/uv/) and a Garmin Connect Personal API key.
      "mcpServers": {
        "Garmin": {
          "command": "/opt/homebrew/bin/uvx",
-         "args": ["--from", "git+https://github.com/kcin1107/garmin-mcp@v0.1.0", "garmin-mcp"]
+         "args": ["--from", "git+https://github.com/kcin1107/garmin-mcp@v0.2.0", "garmin-mcp"]
        }
      }
    }
@@ -43,13 +43,21 @@ Restart the client and ask something like "How did I sleep this week?"
 | Body | `garmin_get_weight`, `garmin_get_weight_goals` |
 | Nutrition | `garmin_get_food_log` |
 | Cycle | `garmin_get_menstrual_cycle`, `garmin_get_menstrual_day` |
+| Analysis | `garmin_analyze_activity`, `garmin_get_personal_bests`, `garmin_get_readiness`, `garmin_summarize` |
 | Activities | `garmin_search_activities`, `garmin_get_activity`, `garmin_get_activity_workouts`, `garmin_get_activity_types`, `garmin_get_wellness_activities`, `garmin_download_activity` |
 
 `garmin_get_day` returns a full overview of one day in a single call. `garmin_download_activity` saves the
 file to `~/Downloads/garmin/<activity_id>.zip` and never overwrites an existing file.
 
+The analysis tools do their own math. `garmin_analyze_activity` downloads one activity file and returns splits,
+best efforts, best power, pace drift, time in zones, laps and strength sets. `garmin_get_personal_bests` ranks your
+fastest times over standard distances and, for running, estimates race times. It reads your activity files, so its
+numbers can differ from Garmin's official records. `garmin_get_readiness` compares one day with the 7 days before it.
+`garmin_summarize` gives weekly or monthly wellness or training totals. Results of the file analysis are cached in
+`~/.cache/garmin-mcp/`, and a call downloads at most 40 new files, so call again if it reports pending activities.
+
 Garmin's Personal API has no endpoints for Training Readiness, Training Status, race predictions or personal
-records, so this server can't return them.
+records, so this server can't return Garmin's own versions of them.
 
 ## Details
 

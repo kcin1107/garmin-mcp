@@ -1,11 +1,12 @@
 [project]
 name = "garmin-mcp"
-version = "0.1.0"
+version = "0.2.0"
 description = "Local MCP server for Garmin Connect Personal API data"
 requires-python = ">=3.12"
 license = "MIT"
 license-files = ["LICENSE"]
 dependencies = [
+    "fitdecode==0.11.0",
     "garmin-connect-personal-api-python==1.1.0",
     "mcp==2.3.0",
 ]

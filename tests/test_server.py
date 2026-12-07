@@ -9,7 +9,7 @@ import pytest
 from garmin_personal_api import GarminPersonalApiError, HttpError
 from mcp.server.mcpserver.exceptions import ToolError
 
-from garmin_mcp import server
+from garmin_mcp import analysis, server
 from garmin_mcp.garmin import GarminService
 
 TODAY = dt.date(2026, 12, 4)
@@ -63,6 +63,7 @@ def fake(monkeypatch, tmp_path):
     monkeypatch.setattr(server, "service", svc)
     monkeypatch.setattr(server, "_today", lambda: TODAY)
     monkeypatch.setattr(server, "DOWNLOAD_DIR", tmp_path / "garmin")
+    monkeypatch.setattr(server, "CACHE_PATH", tmp_path / "cache" / "best-efforts-v1.json")
     return svc
 
 
@@ -76,7 +77,7 @@ def last_call():
 
 def test_tool_count_and_annotations():
     tools = run(server.mcp.list_tools())
-    assert len(tools) == 27
+    assert len(tools) == 31
     by_name = {t.name: t for t in tools}
     assert all(n.startswith("garmin_") for n in by_name)
     assert by_name["garmin_get_sleep"].annotations.read_only_hint is True
@@ -195,3 +196,195 @@ def test_garmin_library_error_is_readable():
     FakeClient.responses["get_activity"] = GarminPersonalApiError("bad thing")
     with pytest.raises(ToolError, match="bad thing"):
         run(server.garmin_get_activity(1))
+
+
+# ---------------------------------------------------------------- analysis tools
+
+
+def calls_to(name):
+    return [c for inst in FakeClient.instances for c in inst.calls if c[0] == name]
+
+
+def test_analyze_validates_input():
+    with pytest.raises(ToolError, match="positive"):
+        run(server.garmin_analyze_activity(0))
+    with pytest.raises(ToolError, match="unit"):
+        run(server.garmin_analyze_activity(5, unit="yard"))
+    assert not FakeClient.instances
+
+
+def test_analyze_downloads_and_analyzes(monkeypatch):
+    FakeClient.responses["download_activity"] = b"zip"
+    seen = {}
+
+    def fake_read(content):
+        seen["content"] = content
+        return {"session": {"sport": "running"}, "records": [], "laps": [], "sets": [], "events": [], "zones": {}}
+
+    monkeypatch.setattr(analysis, "read_fit", fake_read)
+    assert run(server.garmin_analyze_activity(7, "mile")) == {"summary": {"sport": "running"}}
+    assert seen["content"] == b"zip" and last_call() == ("download_activity", (7,), {})
+
+
+def test_analyze_bad_file_is_tool_error():
+    FakeClient.responses["download_activity"] = b"not a zip"
+    with pytest.raises(ToolError, match="ZIP"):
+        run(server.garmin_analyze_activity(7))
+
+
+def by_day(key_values: dict[str, dict]):
+    """Response callable: items of `key_values` ({date: item}) that fall in the requested range."""
+
+    def respond(client):
+        start, end = client.calls[-1][1]
+        return [v for d, v in key_values.items() if start <= dt.date.fromisoformat(d) <= end]
+
+    return respond
+
+
+def test_readiness_compares_with_previous_week():
+    FakeClient.responses["get_daily_sleep_summaries"] = by_day(
+        {f"2026-11-{d:02d}": {"calendarDate": f"2026-11-{d:02d}", "sleepTimeSeconds": 7 * 3600} for d in range(27, 31)}
+        | {"2026-12-04": {"calendarDate": "2026-12-04", "sleepTimeSeconds": 6 * 3600}}
+        | {"2026-12-03": {"calendarDate": "2026-12-03", "sleepTimeSeconds": None}}
+    )
+    FakeClient.responses["get_daily_hrv_summaries"] = lambda c: {
+        "hrvSummaries": [
+            {"calendarDate": "2026-12-03", "lastNightAvg": 40},
+            {"calendarDate": "2026-12-04", "lastNightAvg": 50, "status": "BALANCED",
+             "baseline": {"balancedLow": 38, "balancedUpper": 52}},
+        ]
+    }
+    FakeClient.responses["get_daily_summaries"] = lambda c: {
+        "data": [
+            {"calendarDate": "2026-12-03", "heartRate": {"restingValue": 50}, "bodyBattery": {"maxValue": 80}},
+            {"calendarDate": "2026-12-04", "heartRate": {"restingValue": 54}, "bodyBattery": {"maxValue": 70}},
+        ]
+    }
+    acts = [
+        {"activityName": "Run", "startTimeLocal": "2026-12-04 07:00:00", "duration": 1800.0,
+         "activityTrainingLoad": 100.0, "activityType": {"typeKey": "running"}},
+        {"activityName": "Old", "startTimeLocal": "2026-11-20 07:00:00", "activityTrainingLoad": 80.0,
+         "activityType": {"typeKey": "cycling"}},
+    ]
+    FakeClient.responses["search_activities"] = acts
+    out = run(server.garmin_get_readiness())
+    assert out["sleep_hours"] == {"value": 6.0, "avg_prev_7d": 7.0, "diff": -1.0}
+    assert out["hrv"] == {"value": 50.0, "avg_prev_7d": 40.0, "diff": 10.0, "status": "BALANCED", "balanced_range": [38, 52]}
+    assert out["resting_hr"]["diff"] == 4.0 and out["body_battery_max"]["avg_prev_7d"] == 80.0
+    t = out["training"]
+    assert t["load_7d"] == 100 and t["avg_weekly_load_prev_28d"] == 20 and t["load_ratio"] == 5.0
+    assert t["recent_activities"] == [
+        {"date": "2026-12-04", "name": "Run", "type": "running", "minutes": 30, "training_load": 100}
+    ]
+    assert "errors" not in out
+
+
+def test_readiness_survives_failing_source():
+    FakeClient.responses["get_daily_hrv_summaries"] = http_error(400, "range")
+    out = run(server.garmin_get_readiness("2026-12-03"))
+    assert out["errors"]["hrv"].startswith("Garmin API returned HTTP 400")
+    assert "hrv" not in out and out["date"] == "2026-12-03"
+
+
+def test_summarize_wellness_groups_by_week_and_chunks():
+    FakeClient.responses["get_daily_summaries"] = lambda c: {
+        "data": [
+            {"calendarDate": "2026-11-30", "movement": {"steps": {"value": 6000}}},  # Monday
+            {"calendarDate": "2026-12-02", "movement": {"steps": {"value": 8000}}, "heartRate": {"restingValue": 52}},
+            {"calendarDate": "2026-11-29", "movement": {"steps": {"value": 1000}}},  # Sunday, previous week
+        ]
+    }
+    out = run(server.garmin_summarize(start_date="2026-09-01", end_date="2026-12-04"))
+    weeks = {p["period"]: p for p in out["periods"]}
+    assert weeks["2026-11-30"]["steps"] == 7000 and weeks["2026-11-30"]["resting_hr"] == 52
+    assert weeks["2026-11-30"]["days_with_data"] == 2 and weeks["2026-11-23"]["steps"] == 1000
+    ranges = [c[1] for c in calls_to("get_daily_sleep_summaries")]
+    assert len(ranges) == 4 and ranges[0][0] == dt.date(2026, 9, 1) and ranges[-1][1] == dt.date(2026, 12, 4)
+    assert all((e - s).days < 28 for s, e in ranges)
+    assert all(ranges[i][1] + dt.timedelta(days=1) == ranges[i + 1][0] for i in range(3))
+
+
+def test_summarize_training_by_month():
+    FakeClient.responses["search_activities"] = [
+        {"startTimeLocal": "2026-11-30 07:00:00", "duration": 3600.0, "distance": 10000.0,
+         "activityTrainingLoad": 50.4, "activityType": {"typeKey": "running"}},
+        {"startTimeLocal": "2026-12-01 07:00:00", "duration": 1800.0, "distance": 0,
+         "activityType": {"typeKey": "strength_training"}},
+        {"startTimeLocal": "2026-12-02 07:00:00", "duration": 1800.0, "distance": 5000.0,
+         "activityType": {"typeKey": "running"}},
+    ]
+    out = run(server.garmin_summarize("training", "month"))
+    nov, dec = out["periods"]
+    assert nov == {"period": "2026-11", "activities": 1, "hours": 1.0, "km": 10.0, "training_load": 50,
+                   "by_type": {"running": {"count": 1, "hours": 1.0, "km": 10.0}}}
+    assert dec["activities"] == 2 and dec["by_type"]["running"] == {"count": 1, "hours": 0.5, "km": 5.0}
+
+
+def test_summarize_validates():
+    with pytest.raises(ToolError, match="kind"):
+        run(server.garmin_summarize("sleep"))
+    with pytest.raises(ToolError, match="group_by"):
+        run(server.garmin_summarize(group_by="day"))
+    with pytest.raises(ToolError, match="366"):
+        run(server.garmin_summarize(start_date="2025-01-01"))
+
+
+def run_activity(i: int, key: str = "running", distance: float = 5000.0) -> dict:
+    return {"activityId": i, "activityName": f"Run {i}", "startTimeLocal": "2026-10-01 07:00:00",
+            "distance": distance, "activityType": {"typeKey": key}}
+
+
+def setup_pb(monkeypatch, activities, efforts):
+    FakeClient.responses["get_activity_types"] = [
+        {"key": "running"}, {"key": "trail_running", "parent": "running"}, {"key": "cycling"},
+        {"key": "indoor_rowing", "parent": "fitness_equipment"},
+    ]
+    FakeClient.responses["search_activities"] = lambda c: activities if c.calls[-1][2]["start"] == 0 else []
+    FakeClient.responses["download_activity"] = lambda c: str(c.calls[-1][1][0]).encode()
+    monkeypatch.setattr(analysis, "read_fit", lambda content: {"records": int(content), "events": []})
+    monkeypatch.setattr(analysis, "resample", lambda records, events: {"distance": [records]})
+    monkeypatch.setattr(analysis, "best_times", lambda distance, sport: efforts[distance[0]])
+
+
+def test_personal_bests_filters_types_ranks_and_caches(monkeypatch, tmp_path):
+    acts = [run_activity(1), run_activity(2, "trail_running"), run_activity(3, "cycling"),
+            run_activity(4, distance=0)]
+    setup_pb(monkeypatch, acts, {1: {"5 km": 1500, "1 km": 280}, 2: {"5 km": 1400}})
+    out = run(server.garmin_get_personal_bests())
+    assert out["activities"] == 3  # runs 1, 2 and the zero-distance one
+    assert [b["activity_id"] for b in out["personal_bests"]["5 km"]] == [2, 1]
+    assert out["personal_bests"]["5 km"][0] == {
+        "seconds": 1400, "pace": "4:40/km", "date": "2026-10-01", "activity_id": 2, "name": "Run 2"}
+    assert out["race_estimates"]["10 km"]["from"] == "5 km" and "pending" not in out
+    assert "not Garmin's official" in out["note"]
+    assert {c[1][0] for c in calls_to("download_activity")} == {1, 2}  # no cycling, no zero distance
+    assert "activity_type" not in calls_to("search_activities")[0][2]  # filtered locally
+    assert server.CACHE_PATH.exists() and not server.CACHE_PATH.with_suffix(".tmp").exists()
+
+    run(server.garmin_get_personal_bests())
+    assert len(calls_to("download_activity")) == 2  # second call is served from the cache
+
+
+def test_personal_bests_download_cap_gives_pending(monkeypatch):
+    acts = [run_activity(i) for i in range(1, 46)]
+    setup_pb(monkeypatch, acts, {i: {"5 km": 1000 + i} for i in range(1, 46)})
+    out = run(server.garmin_get_personal_bests())
+    assert len(calls_to("download_activity")) == 40 and out["pending"] == 5 and "call again" in out["note"]
+    out = run(server.garmin_get_personal_bests())
+    assert len(calls_to("download_activity")) == 45 and "pending" not in out
+
+
+def test_personal_bests_validates(monkeypatch):
+    with pytest.raises(ToolError, match="sport"):
+        run(server.garmin_get_personal_bests(sport="swimming"))
+    with pytest.raises(ToolError, match="366"):
+        run(server.garmin_get_personal_bests(start_date="2025-01-01"))
+
+
+def test_personal_bests_rowing_matches_by_key(monkeypatch):
+    acts = [run_activity(1, "indoor_rowing"), run_activity(2, "rowing_v2"), run_activity(3, "running")]
+    setup_pb(monkeypatch, acts, {1: {"500 m": 130}, 2: {"500 m": 120}})
+    out = run(server.garmin_get_personal_bests(sport="rowing"))
+    assert [b["activity_id"] for b in out["personal_bests"]["500 m"]] == [2, 1]
+    assert "race_estimates" not in out
