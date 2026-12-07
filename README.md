@@ -14,25 +14,20 @@ You need [uv](https://docs.astral.sh/uv/) and a Garmin Connect Personal API key.
    in Garmin Connect.
 2. Save it to `~/.config/garmin/connect-personal-api-key` (the file holds only the key), or set
    `GARMIN_PERSONAL_API_KEY`.
-3. Clone the repo:
-
-   ```bash
-   git clone https://github.com/kcin1107/garmin-mcp.git
-   ```
-
-4. Add the server to your MCP client. For Claude Desktop, put this in `claude_desktop_config.json` and use
-   absolute paths:
+3. Add the server to your MCP client. For Claude Desktop, put this in `claude_desktop_config.json`:
 
    ```json
    {
      "mcpServers": {
        "Garmin": {
-         "command": "/opt/homebrew/bin/uv",
-         "args": ["run", "--directory", "/path/to/garmin-mcp", "--frozen", "garmin-mcp"]
+         "command": "/opt/homebrew/bin/uvx",
+         "args": ["--from", "git+https://github.com/kcin1107/garmin-mcp@v0.1.0", "garmin-mcp"]
        }
      }
    }
    ```
+
+   Use the absolute path to `uvx` (`which uvx` prints it). uv installs the pinned release on first start.
 
 Restart the client and ask something like "How did I sleep this week?"
 
@@ -67,10 +62,13 @@ or token.
 ## Development
 
 ```bash
+git clone https://github.com/kcin1107/garmin-mcp.git
+cd garmin-mcp
 uv run --frozen pytest -q
 ```
 
-The tests use a fake client and make no network calls.
+The tests use a fake client and make no network calls. To run your local copy, point the client at `uv` with
+`["run", "--directory", "/path/to/garmin-mcp", "--frozen", "garmin-mcp"]`.
 
 ## License
 
