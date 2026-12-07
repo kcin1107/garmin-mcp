@@ -1,41 +1,77 @@
 # garmin-mcp
 
-A small local [MCP](https://modelcontextprotocol.io) server for your Garmin data. It is a thin layer over Garmin's
-official Personal API client (`garmin-connect-personal-api-python`) and Anthropic's `mcp` SDK, over stdio.
-It exposes 27 `garmin_*` tools: a one-call day overview (`garmin_get_day`), sleep, HRV, Body Battery, stress,
-steps, heart rate, SpO2, VO2 Max, weight, nutrition, menstrual cycle, activity search/details and activity
-file download. Everything is read-only except `garmin_download_activity`, which saves
-`~/Downloads/garmin/<activity_id>.zip` and never overwrites.
+An MCP server that lets Claude (or any MCP client) read your Garmin Connect data: sleep, HRV, Body Battery,
+stress, steps, heart rate, workouts and more. It runs locally over stdio and uses Garmin's official
+[Personal API client](https://github.com/garmin/connect-personal-api-python).
 
-Not available (Garmin's Personal API does not offer them): Training Readiness, Training Status, race
-predictions, personal records.
+All tools are read-only, except one that downloads activity files.
 
-## Conventions
-- Dates are `YYYY-MM-DD`. Single-day tools default to today; range tools default to the last 7 days ending today.
-- Start after end, or a malformed date, is rejected with a clear message.
-- Empty answers return `{"no_data": "..."}`; list answers are wrapped as `{"results": [...]}`.
-- On HTTP 401 a fresh bearer token is fetched once and the call retried. Other Garmin errors are returned as readable
-  tool errors; the key and token are never included.
+## Setup
 
-## Authentication
-The Personal API key is read by the library from `GARMIN_PERSONAL_API_KEY` or
-`~/.config/garmin/connect-personal-api-key`. The bearer token is cached by the library in
-`~/.config/garmin/connect-personal-api-bearer-token.json` (shared with the `gc-personal` CLI).
+You need [uv](https://docs.astral.sh/uv/) and a Garmin Connect Personal API key.
 
-## Run
-    uv run --directory /path/to/garmin-mcp --frozen garmin-mcp
+1. Create a key on the [Personal API Token page](https://connect.garmin.com/app/settings/personalApiToken)
+   in Garmin Connect.
+2. Save it to `~/.config/garmin/connect-personal-api-key` (the file holds only the key), or set
+   `GARMIN_PERSONAL_API_KEY`.
+3. Clone the repo:
 
-Example Claude desktop config entry (use the absolute path to `uv`):
+   ```bash
+   git clone https://github.com/kcin1107/garmin-mcp.git
+   ```
 
-    "Garmin": {"command": "/opt/homebrew/bin/uv",
-               "args": ["run", "--directory", "/path/to/garmin-mcp", "--frozen", "garmin-mcp"]}
+4. Add the server to your MCP client. For Claude Desktop, put this in `claude_desktop_config.json` and use
+   absolute paths:
 
-## Checks
-    uv lock && uv run --frozen pytest -q
-    uv run --frozen python -c "import asyncio; from garmin_mcp.server import mcp; print(len(asyncio.run(mcp.list_tools())))"   # 27
+   ```json
+   {
+     "mcpServers": {
+       "Garmin": {
+         "command": "/opt/homebrew/bin/uv",
+         "args": ["run", "--directory", "/path/to/garmin-mcp", "--frozen", "garmin-mcp"]
+       }
+     }
+   }
+   ```
 
-Dependencies are pinned exactly in `pyproject.toml`; `uv.lock` is checked in. Note that `mcp` 2.x renamed
-`FastMCP` to `MCPServer` (`mcp.server.mcpserver`).
+Restart the client and ask something like "How did I sleep this week?"
+
+## Tools
+
+| Area | Tools |
+|---|---|
+| Overview | `garmin_get_day`, `garmin_get_daily_summaries`, `garmin_get_profile` |
+| Sleep | `garmin_get_sleep`, `garmin_get_sleep_summaries` |
+| HRV | `garmin_get_hrv`, `garmin_get_hrv_summaries` |
+| Daily health | `garmin_get_body_battery`, `garmin_get_stress`, `garmin_get_steps`, `garmin_get_heart_rate`, `garmin_get_heart_rate_zones`, `garmin_get_spo2`, `garmin_get_hydration` |
+| Fitness | `garmin_get_vo2_max`, `garmin_get_fitness_age` |
+| Body | `garmin_get_weight`, `garmin_get_weight_goals` |
+| Nutrition | `garmin_get_food_log` |
+| Cycle | `garmin_get_menstrual_cycle`, `garmin_get_menstrual_day` |
+| Activities | `garmin_search_activities`, `garmin_get_activity`, `garmin_get_activity_workouts`, `garmin_get_activity_types`, `garmin_get_wellness_activities`, `garmin_download_activity` |
+
+`garmin_get_day` returns a full overview of one day in a single call. `garmin_download_activity` saves the
+file to `~/Downloads/garmin/<activity_id>.zip` and never overwrites an existing file.
+
+Garmin's Personal API has no endpoints for Training Readiness, Training Status, race predictions or personal
+records, so this server can't return them.
+
+## Details
+
+Dates use `YYYY-MM-DD`. Single-day tools default to today, and range tools default to the last 7 days.
+
+The library caches the bearer token in `~/.config/garmin/connect-personal-api-bearer-token.json`. When Garmin
+answers with HTTP 401, the server fetches a new token and retries once. Error messages never contain your key
+or token.
+
+## Development
+
+```bash
+uv run --frozen pytest -q
+```
+
+The tests use a fake client and make no network calls.
 
 ## License
+
 MIT, see [LICENSE](LICENSE).
