@@ -8,7 +8,7 @@ All tools are read-only, except one that downloads activity files.
 
 ## Local setup
 
-Version **0.5.0** includes 43 tools. See the [changelog](CHANGELOG.md) for changes.
+Version **0.5.1** includes 43 tools. See the [changelog](CHANGELOG.md) for changes.
 Use the local checkout if the release tag is unavailable.
 
 You need [uv](https://docs.astral.sh/uv/) and a Garmin Connect Personal API key.
@@ -34,14 +34,14 @@ You need [uv](https://docs.astral.sh/uv/) and a Garmin Connect Personal API key.
    }
    ```
 
-   **Pinned installation (requires the v0.5.0 Git tag)**
+   **Pinned installation (requires the v0.5.1 Git tag)**
 
    ```json
    {
      "mcpServers": {
        "Garmin": {
          "command": "/opt/homebrew/bin/uvx",
-         "args": ["--from", "git+https://github.com/kcin1107/garmin-mcp@v0.5.0", "garmin-mcp"]
+         "args": ["--from", "git+https://github.com/kcin1107/garmin-mcp@v0.5.1", "garmin-mcp"]
        }
      }
    }
