@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.1
 
 - Remove the remote deployment preview. The server runs locally over stdio only.
 
