@@ -25,9 +25,12 @@ POWER_WINDOWS = [
 # FIT message name -> fields kept
 FIELDS = {
     "session": ["sport", "sub_sport", "total_timer_time", "total_distance", "avg_heart_rate",
-                "max_heart_rate", "avg_power", "normalized_power", "total_ascent"],
+                "max_heart_rate", "avg_power", "normalized_power", "total_ascent", "avg_cadence",
+                "avg_running_cadence", "avg_step_length", "avg_stance_time",
+                "avg_vertical_oscillation", "pool_length", "avg_stroke_distance"],
+    "length": ["length_type", "total_timer_time", "total_strokes", "swim_stroke"],
     "record": ["timestamp", "distance", "heart_rate", "power"],
-    "lap": ["total_timer_time", "total_distance", "avg_heart_rate", "avg_power", "total_ascent"],
+    "lap": ["total_timer_time", "total_distance", "avg_heart_rate", "avg_power", "total_ascent", "swim_stroke"],
     "set": ["set_type", "duration", "repetitions", "weight", "category", "category_subtype"],
 }
 ZONE_FIELDS = [
@@ -40,10 +43,12 @@ def read_fit(zip_bytes: bytes) -> dict[str, Any]:
     try:
         with zipfile.ZipFile(io.BytesIO(zip_bytes)) as z:
             name = next(n for n in z.namelist() if n.lower().endswith(".fit"))
+            if z.getinfo(name).file_size > 64 * 1024 * 1024:
+                raise ValueError("FIT file exceeds the 64 MiB analysis limit.")
             data = z.read(name)
     except (zipfile.BadZipFile, StopIteration):
         raise ValueError("The download is not a ZIP with a FIT file.") from None
-    fit: dict[str, Any] = {"session": {}, "records": [], "laps": [], "sets": [], "events": [], "zones": {}}
+    fit: dict[str, Any] = {"session": {}, "records": [], "laps": [], "lengths": [], "sets": [], "events": [], "zones": {}}
     try:
         with fitdecode.FitReader(io.BytesIO(data)) as reader:
             for msg in reader:
@@ -60,7 +65,7 @@ def _store(fit: dict[str, Any], msg: Any) -> None:
 
     if msg.name == "session" and not fit["session"]:
         fit["session"] = pick(FIELDS["session"])
-    elif msg.name in ("record", "lap", "set"):
+    elif msg.name in ("record", "lap", "set", "length"):
         fit[msg.name + "s"].append(pick(FIELDS[msg.name]))
     elif msg.name == "event" and msg.get_value("event", fallback=None) == "timer":
         fit["events"].append(tuple(msg.get_value(n, fallback=None) for n in ("timestamp", "event_type")))
@@ -113,6 +118,8 @@ def resample(records: list[dict], events: list[tuple]) -> dict[str, list]:
     if not records:
         return {"distance": [], "hr": [], "power": []}
     times = timer_seconds(records, events)
+    if times[-1] > 7 * 86400 or any(a > b for a, b in zip(times, times[1:])):
+        raise ValueError("Invalid or excessive FIT timeline.")
     last = int(times[-1])
 
     def track(field: str, linear: bool) -> tuple[list, list]:
@@ -233,7 +240,7 @@ def halves(line: dict, sport: str, unit: str = "km") -> dict[str, Any]:
         return {}
     parts = [
         (mid, distance[mid] - distance[0], hr[:mid]),
-        (len(distance) - 1 - mid, distance[-1] - distance[mid], hr[mid:]),
+        (len(distance) - 1 - mid, distance[-1] - distance[mid], hr[mid:-1]),
     ]
     out, ratios = {}, []
     for name, (seconds, meters, beats) in zip(("first", "second"), parts):
@@ -242,7 +249,7 @@ def halves(line: dict, sport: str, unit: str = "km") -> dict[str, Any]:
             return {}
         out[name] = {**rate(seconds, meters, sport, unit), "avg_hr": round(avg)}
         ratios.append(meters / seconds / avg)
-    out["decoupling_pct"] = round((ratios[0] / ratios[1] - 1) * 100, 1)
+    out["decoupling_pct"] = round((1 - ratios[1] / ratios[0]) * 100, 1)
     return out
 
 
@@ -273,12 +280,18 @@ def laps(raw: list[dict], sport: str, unit: str = "km") -> list[dict]:
     return out
 
 
+def exercise_codes(value):
+    """FIT can encode a single category code or an array of codes."""
+    values = value if isinstance(value, (tuple, list)) else [value]
+    return [v for v in values if v is not None]
+
+
 def sets(raw: list[dict]) -> list[dict]:
     """Active strength sets with the rest that follows each."""
     out = []
     for s in raw:
         if s["set_type"] == "active":
-            names = [n for n in (s["category_subtype"] or []) + (s["category"] or []) if n is not None]
+            names = exercise_codes(s["category_subtype"]) + exercise_codes(s["category"])
             out.append(clean({
                 "exercise": names[0] if names else None, "seconds": rounded(s["duration"]),
                 "reps": s["repetitions"], "weight_kg": s["weight"],

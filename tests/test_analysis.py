@@ -88,7 +88,7 @@ def test_halves_and_decoupling():
     distance = first + [300 + i * 3.0 for i in range(1, 101)]
     out = analysis.halves({"distance": distance, "hr": [100] * 100 + [110] * 101, "power": []}, "running")
     assert out["first"]["avg_hr"] == 100 and out["second"]["avg_hr"] == 110
-    assert out["decoupling_pct"] == 10.0
+    assert out["decoupling_pct"] == 9.1
     assert analysis.halves(steady(3, 100, hr=None), "running") == {}
 
 
@@ -147,3 +147,9 @@ def test_analyze_omits_empty_sections():
 
 def test_rate_swimming_is_per_100m():
     assert analysis.rate(112, 100, "swimming", "mile") == {"seconds": 112, "pace": "1:52/100m"}
+
+
+def test_invalid_fit_timelines():
+    for rows in ([rec(0), rec(10), rec(5)], [rec(0), rec(8 * 86400)]):
+        with pytest.raises(ValueError, match="timeline"):
+            analysis.resample(rows, [])

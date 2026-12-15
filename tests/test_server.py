@@ -77,7 +77,7 @@ def last_call():
 
 def test_tool_count_and_annotations():
     tools = run(server.mcp.list_tools())
-    assert len(tools) == 31
+    assert len(tools) == 43
     by_name = {t.name: t for t in tools}
     assert all(n.startswith("garmin_") for n in by_name)
     assert by_name["garmin_get_sleep"].annotations.read_only_hint is True
@@ -136,7 +136,7 @@ def test_persistent_401_gives_error_not_loop(fake):
 
 def test_other_http_error_no_retry_and_readable(fake):
     FakeClient.responses["get_daily_sleep"] = http_error(500, "server broke")
-    with pytest.raises(ToolError, match="HTTP 500: server broke"):
+    with pytest.raises(ToolError, match="HTTP 500$"):
         run(server.garmin_get_sleep())
     assert len(FakeClient.instances[0].calls) == 1
     assert fake.auth_log == [False]
@@ -163,7 +163,7 @@ def test_day_overview_tolerates_failing_section():
     FakeClient.responses["get_daily_sleep"] = None
     out = run(server.garmin_get_day("2026-12-03"))
     assert out["date"] == "2026-12-03"
-    assert out["hrv"] == {"error": "Garmin API returned HTTP 404: nope"}
+    assert out["hrv"] == {"error": "Garmin API returned HTTP 404"}
     assert "no_data" in out["sleep"]
     assert out["summary"] == {"ok": "get_daily_summaries"}
     day = dt.date(2026, 12, 3)
@@ -194,7 +194,7 @@ def test_download_saves_and_does_not_overwrite(tmp_path):
 
 def test_garmin_library_error_is_readable():
     FakeClient.responses["get_activity"] = GarminPersonalApiError("bad thing")
-    with pytest.raises(ToolError, match="bad thing"):
+    with pytest.raises(ToolError, match="Garmin client error"):
         run(server.garmin_get_activity(1))
 
 
@@ -388,3 +388,298 @@ def test_personal_bests_rowing_matches_by_key(monkeypatch):
     out = run(server.garmin_get_personal_bests(sport="rowing"))
     assert [b["activity_id"] for b in out["personal_bests"]["500 m"]] == [2, 1]
     assert "race_estimates" not in out
+
+
+def test_daily_summary_query_and_errors():
+    run(server.garmin_get_daily_summary())
+    assert last_call() == ("get", ("/usersummary-service/usersummary/daily",),
+                           {"params": {"calendarDate": "2026-12-04"}})
+    FakeClient.responses["get"] = http_error(403)
+    with pytest.raises(ToolError, match="403"):
+        run(server.garmin_get_daily_summary())
+
+
+def test_individual_weights_chunked():
+    FakeClient.responses["get"] = [{"weight": 80000}, {"weight": 80100}]
+    result = run(server.garmin_get_weight_entries("2026-11-06"))
+    assert len(result["results"]) == 4
+    assert last_call()[1] == ("/weight-service/weight/all/2026-12-04/2026-12-04",)
+
+
+def test_load_lookback_and_missing_measurements():
+    FakeClient.responses["search_activities"] = [
+        {"startTimeLocal": "2026-11-07", "activityTrainingLoad": 5},
+        {"startTimeLocal": "2026-11-27", "activityTrainingLoad": 15},
+        {"startTimeLocal": "2026-11-28", "activityTrainingLoad": 18},
+        {"startTimeLocal": "2026-12-03", "activityTrainingLoad": 0},
+    ]
+    row = run(server.garmin_get_training_load("2026-12-04"))["days"][0]
+    assert (row["load_7d"], row["load_28d"], row["change_vs_previous_7d"]) == (18, 38, 3)
+    FakeClient.responses["search_activities"].append({"startTimeLocal": "2026-12-04"})
+    row = run(server.garmin_get_training_load("2026-12-04"))["days"][0]
+    assert row["activities_without_load_28d"] == 1 and "change_vs_previous_7d" not in row
+    FakeClient.responses["search_activities"] = http_error(503)
+    assert "days" not in run(server.garmin_get_training_load())
+
+
+def test_distribution():
+    FakeClient.responses["search_activities"] = [
+        {"activityType": {"typeKey": "running"}, "duration": 120, "hrTimeInZone_2": 100},
+        {"activityType": {"typeKey": "swimming"}, "duration": 40},
+    ]
+    sports = run(server.garmin_get_training_distribution())["sports"]
+    assert sports["running"]["time_percent"] == 75
+    assert sports["running"]["hr_zone_seconds"] == {"2": 100}
+    assert sports["swimming"]["activities_without_zones"] == 1
+
+
+def test_fitness_and_recovery_with_partial_data():
+    FakeClient.responses.update(
+        get_daily_vo2_max=[{"generic": {"calendarDate": str(TODAY), "vo2MaxPreciseValue": 50.2}}],
+        get_daily_hrv_summaries=http_error(404),
+        get_daily_summaries=[{"calendarDate": str(TODAY), "heartRate": {"restingValue": 52}},
+                             {"calendarDate": "2026-12-02", "heartRate": {"restingValue": 55}}],
+        search_activities=[{"startTimeLocal": str(TODAY), "maxFtp": 250}],
+    )
+    fit = run(server.garmin_get_fitness_trends("2026-12-01"))
+    assert fit["metrics"]["maxFtp"]["latest"] == 250
+    assert fit["metrics"]["vo2_max_generic"]["latest"] == 50.2
+    recovery = run(server.garmin_get_recovery_trends())
+    assert recovery["metrics"]["resting_hr"]["change"] == -3
+    assert "get_daily_hrv_summaries" in recovery["errors"]
+
+
+def test_overnight_sleep():
+    FakeClient.responses["get_daily_sleep_summaries"] = [
+        {"sleepStartTimestampLocal": 1430 * 60000, "sleepTimeSeconds": 28800},
+        {"sleepStartTimestampLocal": 1450 * 60000, "sleepTimeSeconds": 25200},
+    ]
+    result = run(server.garmin_get_sleep_consistency())
+    assert result["mean_local_bedtime"] == "00:00"
+    assert result["bedtime_sd_minutes"] == 10 and result["duration_sd_minutes"] == 30
+
+
+def test_energy_balance_no_inferred_deficit():
+    def respond(client):
+        _, (path,), kwargs = client.calls[-1]
+        if "weight" in path:
+            return [{"calendarDate": str(TODAY), "weight": 80000}]
+        logged = 2100 if kwargs["params"]["calendarDate"] == str(TODAY) else 0
+        return {"consumedKilocalories": logged, "totalKilocalories": 2200}
+    FakeClient.responses["get"] = respond
+    result = run(server.garmin_get_energy_balance("2026-12-03"))
+    assert "balance_kcal" not in result["days"][0]
+    assert result["days"][1]["balance_kcal"] == -100
+    assert result["weight_raw"]["latest"] == 80000
+    with pytest.raises(ToolError):
+        run(server.garmin_get_energy_balance("2026-10-01"))
+
+
+def fit_zip(*messages):
+    """Build a minimal FIT file using little-endian definition/data pairs and a valid CRC."""
+    import io
+    import struct
+    import zipfile
+    from fitdecode.utils import compute_crc
+
+    body = bytearray()
+    for number, fields, values in messages:
+        body.extend(struct.pack("<BBBHB", 64, 0, 0, number, len(fields)))
+        for field in fields:
+            body.extend(bytes(field))
+        body.extend(b"\0" + values)
+    data = struct.pack("<BBHI4s", 12, 16, 100, len(body), b".FIT") + body
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as z:
+        z.writestr("test.fit", data + struct.pack("<H", compute_crc(data)))
+    return archive.getvalue()
+
+
+def test_real_fit_running_and_comparison():
+    import struct
+    def workout(client):
+        activity_id = client.calls[-1][1][0]
+        return fit_zip((18, [(5, 1, 0), (18, 1, 2), (134, 2, 132), (91, 2, 132), (89, 2, 132)],
+                        struct.pack("<BBHHH", 1, 80 + activity_id, 10500, 2450, 850)))
+    FakeClient.responses["download_activity"] = workout
+    dynamics = run(server.garmin_get_running_dynamics(1))
+    assert dynamics == {"step_length_mm": 1050, "ground_contact_ms": 245,
+                        "vertical_oscillation_mm": 85, "steps_per_minute": 162}
+    result = run(server.garmin_compare_activities([1, 2]))
+    assert result["activities"][1]["change_from_first"]["steps_per_minute"] == 2
+    with pytest.raises(ToolError):
+        run(server.garmin_compare_activities([1, 1]))
+
+
+def test_real_fit_swim():
+    import struct
+    fields = [(4, 4, 134), (5, 2, 132), (12, 1, 0)]
+    FakeClient.responses["download_activity"] = fit_zip(
+        (18, [(5, 1, 0)], bytes([5])),
+        (101, fields, struct.pack("<IHB", 25000, 14, 1)),
+        (101, fields, struct.pack("<IHB", 20000, 0, 0)),
+    )
+    result = run(server.garmin_get_swimming_analysis(1))
+    assert result["mean_swolf"] == 39 and len(result["lengths"]) == 1
+    with pytest.raises(ToolError):
+        run(server.garmin_get_running_dynamics(1))
+
+
+def test_real_fit_strength():
+    import struct
+    FakeClient.responses["download_activity"] = fit_zip(
+        (225, [(3, 2, 132), (4, 2, 132), (5, 1, 0), (7, 2, 132)],
+         struct.pack("<HHBH", 8, 320, 1, 0)),
+    )
+    session = run(server.garmin_get_strength_progress([1, 2]))["activities"][1]
+    exercise = next(iter(session["exercises"].values()))
+    assert exercise["change_from_first"]["volume_kg"] == 0
+    assert exercise["volume_kg"] == 160 and exercise["max_weight_kg"] == 20
+
+
+def test_repeated_page_stops():
+    FakeClient.responses["search_activities"] = [run_activity(i) for i in range(100)]
+    result = run(server.garmin_get_training_distribution())
+    assert len(calls_to("search_activities")) == 2
+    assert "repeated" in result["errors"]["activities"]
+    assert result["sports"]["running"]["activities"] == 100
+
+
+def test_pb_stops_on_auth_failure(monkeypatch):
+    setup_pb(monkeypatch, [run_activity(1), run_activity(2)], {})
+    FakeClient.responses["download_activity"] = http_error(401, "private")
+    with pytest.raises(server.AuthenticationError, match="HTTP 401$"):
+        run(server.garmin_get_personal_bests())
+    assert len(calls_to("download_activity")) == 2
+
+
+def test_corrupt_cache_is_ignored():
+    server.CACHE_PATH.parent.mkdir()
+    server.CACHE_PATH.write_text('{"1": null, "2": {"1 km": "bad"}, "3": {"1 km": 300}}')
+    assert server._load_cache() == {"3": {"1 km": 300}}
+    server.CACHE_PATH.write_text("[]")
+    assert server._load_cache() == {}
+    server._save_cache({"1": {}})
+    assert server.CACHE_PATH.stat().st_mode & 0o077 == 0
+
+
+@pytest.mark.parametrize("error", [http_error(500, "private"), GarminPersonalApiError("private")])
+def test_upstream_text_never_returned(error):
+    for method, fn in [("get_activity", server.garmin_get_activity),
+                       ("download_activity", server.garmin_download_activity)]:
+        FakeClient.responses[method] = error
+        with pytest.raises(ToolError) as caught:
+            run(fn(1))
+        assert "private" not in str(caught.value)
+
+
+def test_validation_runner_offline(monkeypatch, capsys):
+    from garmin_mcp import validate_live
+    import struct
+    sessions = {"running": 1, "swimming": 5, "strength_training": 10}
+    acts = [run_activity(i, key, distance=None) for i, key in enumerate([*sessions, "running"], 1)]
+    FakeClient.responses["search_activities"] = acts
+    FakeClient.responses["get_activity_types"] = []
+    FakeClient.responses["get_user_profile_settings"] = {"name": "private"}
+    def download(client):
+        i = client.calls[-1][1][0]
+        sport = sessions[acts[i - 1]["activityType"]["typeKey"]]
+        return fit_zip((18, [(5, 1, 0), (18, 1, 2)], struct.pack("<BB", sport, 80)))
+    FakeClient.responses["download_activity"] = download
+    assert run(validate_live.check()) == 0
+    output = capsys.readouterr().out
+    assert "private" not in output
+    tools = [line for line in output.splitlines() if not line.startswith("check_")]
+    assert len(tools) == 43 and all("SKIP" not in line for line in tools)
+
+
+def test_readiness_omits_load_after_activity_failure():
+    FakeClient.responses["search_activities"] = http_error(503)
+    result = run(server.garmin_get_readiness())
+    assert "training" not in result and "activities" in result["errors"]
+
+
+def test_numerical_reconciliation():
+    from garmin_mcp.validate_live import activity_args, numerical_checks
+    activities = [dict(run_activity(1), startTimeLocal=str(TODAY), duration=1500, averageHR=150,
+                       averageRunningCadenceInStepsPerMinute=170, activityTrainingLoad=50),
+                  dict(run_activity(2), startTimeLocal="2026-11-27", activityTrainingLoad=100)]
+    data = {
+        "analyze_activity": {"summary": {"distance_m": 5000, "timer_seconds": 1500, "avg_hr": 150}},
+        "get_running_dynamics": {"steps_per_minute": 170},
+        "compare_activities": {"activities": [{"activity_id": 1, "metrics": {"pace_seconds_per_km": 300}}]},
+        "get_training_load": {"days": [{"load_7d": 50, "load_28d": 150}]},
+        "get_sleep_summaries": {"results": [{"sleepTimeSeconds": 27000}]},
+        "get_sleep_consistency": {"mean_sleep_hours": 7.5},
+        "get_daily_summary": {"consumedKilocalories": 1800, "totalKilocalories": 2100},
+        "get_energy_balance": {"days": [{"balance_kcal": -300}]},
+    }
+    selected = activity_args(activities)
+    checks = numerical_checks(data, activities, selected, TODAY)
+    assert len(checks) == 9 and set(checks.values()) == {"OK"}
+    data["get_running_dynamics"]["steps_per_minute"] = 85
+    data["get_energy_balance"]["days"][0]["balance_kcal"] = 300
+    checks = numerical_checks(data, activities, selected, TODAY)
+    assert checks["cadence_spm"] == checks["energy_kcal"] == "MISMATCH"
+
+
+def test_pace_diagnostics_distinguish_source_and_math():
+    from garmin_mcp.validate_live import numerical_checks
+    activities = [dict(run_activity(1), duration=1500), dict(run_activity(2), duration=1500)]
+    rows = [{"activity_id": 1, "metrics": {"distance_m": 5000, "timer_seconds": 1500,
+                                          "pace_seconds_per_km": 330}},
+            {"activity_id": 2, "metrics": {"distance_m": 4000, "timer_seconds": 1600,
+                                          "pace_seconds_per_km": 400}}]
+    reasons = {}
+    checks = numerical_checks({"compare_activities": {"activities": rows}}, activities,
+                              {"get_running_dynamics": {"activity_id": 1}}, TODAY, reasons=reasons)
+    assert checks["pace_1_seconds_per_km"] == checks["pace_2_seconds_per_km"] == "MISMATCH"
+    assert reasons["pace_1_seconds_per_km"] == "FIT pace calculation, same as checked run"
+    assert reasons["pace_2_seconds_per_km"] == "timer differs, distance differs, different activity"
+
+
+def test_full_history_uses_complete_window_without_imputing_load():
+    from garmin_mcp.validate_live import numerical_checks
+    history = [run_activity(i) for i in range(100)]
+    recent = [{"startTimeLocal": str(TODAY), "activityTrainingLoad": 0},
+              {"startTimeLocal": str(TODAY - dt.timedelta(days=8)), "activityTrainingLoad": None}]
+    data = {"get_training_load": {"days": [{"load_7d": 0, "load_28d": 0}]},
+            "get_daily_summary": {"consumedKilocalories": 0, "totalKilocalories": 2000}}
+    reasons = {}
+    checks = numerical_checks(data, history, {}, TODAY, reasons=reasons, load_reference=recent)
+    assert checks["load_7d"] == "OK"
+    assert checks["load_28d"] == "SKIP" and reasons["load_28d"] == "missing activity load"
+    assert reasons["energy_kcal"] == "no positive logged intake"
+
+
+def test_validator_prefers_two_measured_runs_over_unrelated_pair():
+    from garmin_mcp.validate_live import activity_args
+    activities = [run_activity(1, "strength_training"), run_activity(2, "strength_training"),
+                  run_activity(3, distance=0), dict(run_activity(4), duration=1500),
+                  dict(run_activity(5), duration=1600)]
+    args = activity_args(activities)
+    assert args["compare_activities"] == {"activity_ids": [4, 5]}
+    assert args["analyze_activity"] == args["get_running_dynamics"] == {"activity_id": 4}
+
+
+def test_missing_fit_inputs_skip_but_missing_calculated_pace_fails():
+    from garmin_mcp.validate_live import numerical_checks
+    activities = [dict(run_activity(i), duration=1500) for i in (1, 2)]
+    rows = [{"activity_id": 1, "metrics": {"timer_seconds": 1500}},
+            {"activity_id": 2, "metrics": {"timer_seconds": 1500, "distance_m": 5000}}]
+    reasons = {}
+    checks = numerical_checks({"compare_activities": {"activities": rows}}, activities,
+                              {}, TODAY, reasons=reasons)
+    assert checks["pace_1_seconds_per_km"] == "SKIP"
+    assert reasons["pace_1_seconds_per_km"] == "missing FIT timer or distance"
+    assert checks["pace_2_seconds_per_km"] == "MISMATCH"
+
+
+def test_pace_only_single_run(monkeypatch, capsys):
+    from garmin_mcp import validate_live
+    FakeClient.responses["search_activities"] = [dict(run_activity(1), duration=1500)]
+    FakeClient.responses["download_activity"] = b"fit"
+    monkeypatch.setattr(analysis, "read_fit", lambda _: {"session": {
+        "sport": "running", "total_distance": 5000, "total_timer_time": 1500}})
+    assert run(validate_live.check_pace()) == 0
+    assert capsys.readouterr().out.strip() == "check_pace_1_seconds_per_km OK"

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import json
+import tempfile
 from pathlib import Path
 from statistics import fmean
 from typing import Any
@@ -15,13 +16,15 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import ToolAnnotations
 
-from . import analysis
+from . import analysis, trends
 from .garmin import GarminService
 
 mcp = MCPServer("garmin")
 service = GarminService()
 
 DOWNLOAD_DIR = Path("~/Downloads/garmin").expanduser()
+DAILY_SUMMARY_PATH = "/usersummary-service/usersummary/daily"
+WEIGHT_ENTRIES_PATH = "/weight-service/weight/all/{start}/{end}"
 DEFAULT_RANGE_DAYS = 7
 CHUNK_DAYS = 28  # Garmin rejects some range endpoints beyond 31 days
 MAX_RANGE_DAYS = 366
@@ -68,8 +71,12 @@ def parse_range(start_date: str | None, end_date: str | None) -> tuple[dt.date, 
 
 
 def _http_message(exc: HttpError) -> str:
-    text = (exc.response_text or "").strip().replace("\n", " ")[:300]
-    return f"Garmin API returned HTTP {exc.status_code}" + (f": {text}" if text else "")
+    # Upstream response bodies may echo credentials or personal data.
+    return f"Garmin API returned HTTP {exc.status_code}"
+
+
+class AuthenticationError(ToolError):
+    """Stop multi-activity requests after an unsuccessful token refresh."""
 
 
 def normalize(value: Any) -> dict[str, Any]:
@@ -83,30 +90,28 @@ def normalize(value: Any) -> dict[str, Any]:
     return {"result": value}
 
 
-async def _call(method: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
-    """Call a Garmin client method; convert failures to readable ToolErrors."""
+async def _request(method: str, *args: Any, partial: bool = False, **kwargs: Any) -> Any:
+    """Apply the same redaction and authentication rules to JSON and binary calls."""
     try:
-        return normalize(await service.acall(method, *args, **kwargs))
+        return await service.acall(method, *args, **kwargs)
     except HttpError as exc:
+        if exc.status_code == 401:
+            raise AuthenticationError(_http_message(exc)) from None
+        if partial:
+            return {"error": _http_message(exc)}
         raise ToolError(_http_message(exc)) from None
-    except GarminPersonalApiError as exc:
-        raise ToolError(f"Garmin error: {exc}") from None
+    except GarminPersonalApiError:
+        raise ToolError("Garmin client error. Check API credentials and request parameters.") from None
     except OSError as exc:
         raise ToolError(f"Network or file error ({type(exc).__name__}).") from None
+
+
+async def _call(method: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
+    return normalize(await _request(method, *args, **kwargs))
 
 
 async def _section(method: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
-    """Like _call, but a non-401 HTTP error becomes {"error": ...} for that section."""
-    try:
-        return normalize(await service.acall(method, *args, **kwargs))
-    except HttpError as exc:
-        if exc.status_code == 401:
-            raise ToolError(_http_message(exc)) from None
-        return {"error": _http_message(exc)}
-    except GarminPersonalApiError as exc:
-        raise ToolError(f"Garmin error: {exc}") from None
-    except OSError as exc:
-        raise ToolError(f"Network or file error ({type(exc).__name__}).") from None
+    return normalize(await _request(method, *args, partial=True, **kwargs))
 
 
 # ---------------------------------------------------------------- tools
@@ -456,28 +461,17 @@ async def garmin_download_activity(activity_id: int) -> dict[str, Any]:
     existing = {"path": str(destination), "note": "File already exists; not overwritten."}
     if destination.exists():
         return existing
-    content = await _call_bytes("download_activity", activity_id)
+    content = await _request("download_activity", activity_id)
     try:
         DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
         saved = save_download(content, destination)
-    except GarminPersonalApiError as exc:
+    except GarminPersonalApiError:
         if destination.exists():
             return existing
-        raise ToolError(f"Garmin error: {exc}") from None
+        raise ToolError("Garmin client error. Check API credentials and request parameters.") from None
     except OSError as exc:
         raise ToolError(f"Cannot save download ({type(exc).__name__}).") from None
     return {"path": str(saved), "bytes": len(content)}
-
-
-async def _call_bytes(method: str, *args: Any) -> bytes:
-    try:
-        return await service.acall(method, *args)
-    except HttpError as exc:
-        raise ToolError(_http_message(exc)) from None
-    except GarminPersonalApiError as exc:
-        raise ToolError(f"Garmin error: {exc}") from None
-    except OSError as exc:
-        raise ToolError(f"Network or file error ({type(exc).__name__}).") from None
 
 
 # ---------------------------------------------------------------- analysis helpers
@@ -535,8 +529,12 @@ async def _fetch_activities(start: dt.date, end: dt.date, errors: dict[str, str]
         if "error" in page:
             errors["activities"] = page["error"]
             return items
-        items += page.get("results", [])
-        if len(page.get("results", [])) < 100:
+        batch = page.get("results", [])
+        if items and batch and batch == items[-len(batch):]:
+            errors["activities"] = "Garmin repeated a page. Activity results are incomplete."
+            return items
+        items += batch
+        if len(batch) < 100:
             return items
 
 
@@ -595,16 +593,20 @@ async def garmin_analyze_activity(activity_id: int, unit: str = "km") -> dict[st
         raise ToolError("activity_id must be a positive integer.")
     if unit not in ("km", "mile"):
         raise ToolError('unit must be "km" or "mile".')
-    content = await _call_bytes("download_activity", activity_id)
+    fit = await _fit(activity_id)
     try:
-        return await asyncio.to_thread(lambda: analysis.analyze(analysis.read_fit(content), unit))
-    except ValueError as exc:
-        raise ToolError(str(exc)) from None
+        return await asyncio.to_thread(analysis.analyze, fit, unit)
+    except ValueError:
+        raise ToolError("Invalid FIT activity timeline.") from None
 
 
 def _load_cache() -> dict[str, dict[str, int]]:
     try:
-        return json.loads(CACHE_PATH.read_text())
+        data = json.loads(CACHE_PATH.read_text())
+        if not isinstance(data, dict):
+            return {}
+        return {key: times for key, times in data.items() if isinstance(times, dict)
+                and all(type(value) is int and value > 0 for value in times.values())}
     except (OSError, ValueError):
         return {}
 
@@ -612,9 +614,11 @@ def _load_cache() -> dict[str, dict[str, int]]:
 def _save_cache(cache: dict[str, dict[str, int]]) -> None:
     try:
         CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        tmp = CACHE_PATH.with_suffix(".tmp")
-        tmp.write_text(json.dumps(cache))
-        tmp.replace(CACHE_PATH)
+        with tempfile.TemporaryDirectory(dir=CACHE_PATH.parent) as directory:
+            tmp = Path(directory) / "efforts.json"
+            tmp.touch(mode=0o600)
+            tmp.write_text(json.dumps(cache))
+            tmp.replace(CACHE_PATH)
     except OSError:
         pass  # the cache is an optimization
 
@@ -660,8 +664,10 @@ async def garmin_get_personal_bests(
     try:
         for a in todo[:MAX_DOWNLOADS]:
             try:
-                content = await _call_bytes("download_activity", a["activityId"])
+                content = await _request("download_activity", a["activityId"])
                 cache[str(a["activityId"])] = await asyncio.to_thread(_best_times, content, sport)
+            except AuthenticationError:
+                raise
             except (ToolError, ValueError):
                 failed += 1  # not cached, retried next call
     finally:
@@ -736,7 +742,9 @@ async def garmin_get_readiness(date: str | None = None) -> dict[str, Any]:
         "recent_activities": recent, "load_7d": round(load_7d),
         "avg_weekly_load_prev_28d": round(weekly_before),
     }
-    if weekly_before > 0:
+    if "activities" in errors:
+        training = {}
+    elif weekly_before > 0:
         training["load_ratio"] = round(load_7d / weekly_before, 2)
     return analysis.clean({
         "date": day.isoformat(),
@@ -834,6 +842,225 @@ async def garmin_summarize(
         "periods": [{"period": label, **periods[label]} for label in sorted(periods)],
         "errors": errors,
     })
+
+
+@mcp.tool(annotations=READ)
+async def garmin_get_daily_summary(date: str | None = None) -> dict[str, Any]:
+    """Get Garmin's single-day summary including calorie balance and goals. Defaults to today."""
+    return await _call("get", DAILY_SUMMARY_PATH,
+                       params={"calendarDate": parse_date(date).isoformat()})
+
+
+@mcp.tool(annotations=READ)
+async def garmin_get_weight_entries(
+    start_date: str | None = None, end_date: str | None = None
+) -> dict[str, Any]:
+    """Individual body composition entries, including multiple weigh-ins per day. Default 7 days."""
+    start, end = _long_range(start_date, end_date, 7)
+    entries = []
+    while start <= end:
+        stop = min(end, start + dt.timedelta(days=CHUNK_DAYS - 1))
+        page = await _call("get", WEIGHT_ENTRIES_PATH.format(start=start, end=stop))
+        entries.extend(page.get("results", []))
+        start = stop + dt.timedelta(days=1)
+    return normalize(entries)
+
+
+def _report(start, end, errors, **data):
+    result = analysis.clean(data)
+    if not result:
+        result = {"no_data": NO_DATA}
+    return analysis.clean({"from": str(start), "to": str(end), "errors": errors, **result})
+
+
+@mcp.tool(annotations=READ)
+async def garmin_get_training_load(start_date: str | None = None, end_date: str | None = None) -> dict[str, Any]:
+    """Daily rolling sums of reported activity load, not Garmin's proprietary scores. Default 28 days."""
+    start, end = _long_range(start_date, end_date, 28)
+    errors = {}
+    acts = await _fetch_activities(start - 27 * trends.DAY, end, errors)
+    if errors:
+        return _report(start, end, errors)
+    samples = [(_day_of(a), a.get("activityTrainingLoad")) for a in acts]
+    return _report(start, end, errors, days=trends.rolling_load(samples, start, end))
+
+
+@mcp.tool(annotations=READ)
+async def garmin_get_training_distribution(
+    start_date: str | None = None, end_date: str | None = None
+) -> dict[str, Any]:
+    """Sport balance by duration and reported HR zone seconds per sport. Default 28 days."""
+    start, end = _long_range(start_date, end_date, 28)
+    errors = {}
+    activities = await _fetch_activities(start, end, errors)
+    return _report(start, end, errors, sports=trends.distribution(activities))
+
+
+async def _wellness_trends(start, end, errors, names):
+    fetched, metrics = {}, {}
+    for name in names:
+        method, path, scale = WELLNESS[name]
+        if method not in fetched:
+            fetched[method] = await _fetch_range(method, start, end, errors, method)
+        series = _series(fetched[method], *path, scale=scale)
+        metrics[name] = trends.trend(series)
+    return analysis.clean(metrics)
+
+
+@mcp.tool(annotations=READ)
+async def garmin_get_fitness_trends(start_date: str | None = None, end_date: str | None = None) -> dict[str, Any]:
+    """First, latest, mean and change for VO2 max, resting HR, HRV and recorded thresholds. Default 90 days."""
+    start, end = _long_range(start_date, end_date, 90)
+    errors = {}
+    metrics = await _wellness_trends(start, end, errors, ("resting_hr", "hrv"))
+    vo2 = await _fetch_range("get_daily_vo2_max", start, end, errors, "vo2_max")
+    for sport in ("generic", "cycling", "rowing"):
+        series = {}
+        for item in vo2:
+            record = item.get(sport) or {}
+            day = _day_of(record) or _day_of(item)
+            value = record.get("vo2MaxPreciseValue") or record.get("vo2MaxValue")
+            if day and value:
+                series[day] = value
+        if series:
+            metrics[f"vo2_max_{sport}"] = trends.trend(series)
+    activities = await _fetch_activities(start, end, errors)
+    for field in ("lactateThresholdBpm", "maxFtp"):
+        series = _series(list(reversed(activities)), field)
+        if valid := {d: v for d, v in series.items() if v > 0}:
+            metrics[field] = trends.trend(valid)
+    return _report(start, end, errors, metrics=metrics)
+
+
+@mcp.tool(annotations=READ)
+async def garmin_get_recovery_trends(start_date: str | None = None, end_date: str | None = None) -> dict[str, Any]:
+    """Observed sleep, HRV, resting HR, stress and Body Battery changes. Default 28 days."""
+    start, end = _long_range(start_date, end_date, 28)
+    errors = {}
+    metrics = await _wellness_trends(start, end, errors, (k for k in WELLNESS if k != "steps"))
+    return _report(start, end, errors, metrics=metrics)
+
+
+async def _fit(activity_id):
+    if activity_id <= 0:
+        raise ToolError("activity_id must be a positive integer.")
+    content = await _request("download_activity", activity_id)
+    try:
+        return await asyncio.to_thread(analysis.read_fit, content)
+    except ValueError as exc:
+        raise ToolError(str(exc)) from None
+
+
+def _validate_ids(ids, minimum):
+    if not minimum <= len(ids) <= MAX_DOWNLOADS or len(set(ids)) != len(ids) or min(ids) <= 0:
+        raise ToolError(f"Provide {minimum} to {MAX_DOWNLOADS} distinct positive activity IDs.")
+
+
+@mcp.tool(annotations=READ)
+async def garmin_compare_activities(activity_ids: list[int]) -> dict[str, Any]:
+    """Compare 2–40 same-sport FIT sessions in input order. Differences are relative to the first."""
+    _validate_ids(activity_ids, 2)
+    rows = []
+    for activity_id in activity_ids:
+        session = (await _fit(activity_id))["session"]
+        sport = session.get("sport")
+        if not sport or (rows and sport != rows[0]["sport"]):
+            raise ToolError("Select activities with the same known FIT sport.")
+        metrics = trends.performance(session)
+        row = {"activity_id": activity_id, "sport": sport, "metrics": metrics}
+        if rows:
+            base = rows[0]["metrics"]
+            row["change_from_first"] = {k: round(v - base[k], 3) for k, v in metrics.items() if k in base}
+        rows.append(row)
+    return {"activities": rows}
+
+
+@mcp.tool(annotations=READ)
+async def garmin_get_running_dynamics(activity_id: int) -> dict[str, Any]:
+    """FIT running averages for step length, ground contact, vertical oscillation and cadence."""
+    session = (await _fit(activity_id))["session"]
+    if session.get("sport") != "running":
+        raise ToolError("Select a running activity.")
+    return normalize(analysis.clean({
+        "step_length_mm": session.get("avg_step_length"),
+        "ground_contact_ms": session.get("avg_stance_time"),
+        "vertical_oscillation_mm": session.get("avg_vertical_oscillation"),
+        "steps_per_minute": trends.performance(session).get("steps_per_minute"),
+    }))
+
+
+@mcp.tool(annotations=READ)
+async def garmin_get_swimming_analysis(activity_id: int) -> dict[str, Any]:
+    """FIT swim intervals, stroke distance and SWOLF per active pool length when recorded."""
+    fit = await _fit(activity_id)
+    if fit["session"].get("sport") != "swimming":
+        raise ToolError("Select a swimming activity.")
+    return normalize(trends.swimming(fit))
+
+
+@mcp.tool(annotations=READ)
+async def garmin_get_strength_progress(activity_ids: list[int]) -> dict[str, Any]:
+    """Compare 1–40 FIT workouts in supplied order by exercise code, reps, max kg and volume (kg × reps)."""
+    _validate_ids(activity_ids, 1)
+    rows = []
+    for activity_id in activity_ids:
+        exercises = trends.strength((await _fit(activity_id))["sets"])
+        row = {"activity_id": activity_id}
+        if exercises:
+            row["exercises"] = exercises
+            if rows:
+                baseline = rows[0].get("exercises", {})
+                for key, values in exercises.items():
+                    first = baseline.get(key)
+                    if first and key != "unknown":
+                        values["change_from_first"] = {
+                            field: values[field] - first[field]
+                            for field in ("sets", "reps", "max_weight_kg", "volume_kg")
+                            if field in values and field in first
+                        }
+        else:
+            row["no_data"] = NO_DATA
+        rows.append(row)
+    return {"activities": rows}
+
+
+@mcp.tool(annotations=READ)
+async def garmin_get_sleep_consistency(
+    start_date: str | None = None, end_date: str | None = None
+) -> dict[str, Any]:
+    """Mean bedtime and duration with standard deviations. Assumes overnight sleep. Default 28 days."""
+    start, end = _long_range(start_date, end_date, 28)
+    errors = {}
+    rows = await _fetch_range("get_daily_sleep_summaries", start, end, errors, "sleep")
+    return _report(start, end, errors, **trends.sleep_consistency(rows))
+
+
+@mcp.tool(annotations=READ)
+async def garmin_get_energy_balance(start_date: str | None = None, end_date: str | None = None) -> dict[str, Any]:
+    """Logged intake minus expenditure, with daily weight. One summary call per day, default 7, maximum 28."""
+    start, end = _long_range(start_date, end_date, 7)
+    if (end - start).days >= CHUNK_DAYS:
+        raise ToolError("Energy balance supports up to 28 days per call.")
+    errors, days, weights = {}, [], {}
+    entries = await _section("get", WEIGHT_ENTRIES_PATH.format(start=start, end=end))
+    if "error" in entries:
+        errors["weight"] = entries["error"]
+    for entry in sorted(entries.get("results", []), key=lambda x: x.get("timestampGMT") or 0):
+        if (day := _day_of(entry)) and entry.get("weight"):
+            weights[day] = entry["weight"]
+    for offset in range((end - start).days + 1):
+        day = start + offset * trends.DAY
+        summary = await _section("get", DAILY_SUMMARY_PATH,
+                                 params={"calendarDate": str(day)})
+        if "error" in summary:
+            errors[str(day)] = summary["error"]
+        intake, spent = summary.get("consumedKilocalories"), summary.get("totalKilocalories")
+        row = analysis.clean({"date": str(day), "logged_kcal": intake, "spent_kcal": spent,
+                              "weight_raw": weights.get(day)})
+        if intake and intake > 0 and spent is not None:
+            row["balance_kcal"] = intake - spent
+        days.append(row)
+    return _report(start, end, errors, days=days, weight_raw=trends.trend(weights))
 
 
 def main() -> None:
