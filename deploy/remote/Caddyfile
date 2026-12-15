@@ -1,8 +1,0 @@
-{$MCP_HOST} {
-	handle /mcp {
-		reverse_proxy garmin:8000
-	}
-	handle {
-		respond 404
-	}
-}

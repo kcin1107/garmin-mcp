@@ -153,12 +153,6 @@ results return a nonzero exit code. This checks API fields independently of the 
 Local FIT analysis limits decompressed FIT files to 64 MiB and per-second resampling to
 seven days of timer time to bound memory use.
 
-## After 0.5.0
-
-The 0.5.0 command uses local stdio. A separate [remote deployment preview](deploy/remote/README.md)
-uses Streamable HTTP, Docker Compose, HTTPS and a single-account bearer token.
-It has not been tested on a deployed Docker host.
-
 ## License
 
 MIT, see [LICENSE](LICENSE).
