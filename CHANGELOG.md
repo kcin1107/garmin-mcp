@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Remove the remote deployment preview. The server runs locally over stdio only.
+
 ## 0.5.0
 
 This release brings the local stdio server from 31 to 43 tools.
